@@ -58,6 +58,10 @@ With the pinned Paimon dependency, `prepare_backfill` fails closed with `NotImpl
 
 ## Lake retrieval contract
 
+The Lake Lance index builders pin the latest V2 snapshot at open. `build_lance_vector_index` trains IVF-Flat on fixed-size Float32 lists with L2, cosine or dot distance. `build_lance_fts_index` trains BM25 on Utf8 or LargeUtf8. The fragment reader applies deletion vectors and preserves the physical addresses of visible rows. Stable-row-ID tables use their stored row IDs as index keys. Both builders skip NULL values, and IVF-Flat also skips vectors with NULL elements. The published coverage includes every fragment in the pinned manifest, including fragments with no indexable values.
+
+Each build reserves a new UUID directory with a create-only write. It checks the pinned manifest identity and publishes through one conditional Lance `CreateIndex` transaction. The successful commit advances the version by one. A stale baseline or a competing commit rejects publication and leaves the attempt's index files as orphans invisible to readers. S3 stores must support atomic `PutMode::Create`.
+
 Open a snapshot with `LakeTableOptions::required_indices` listing the vector index and, for hybrid retrieval, the full-text index. Register the open handle in `LakeSearchCatalog` and register the two table functions with the host. Paimon retrieval requires Data Evolution, row tracking and global indexes. Primary-key search is unsupported.
 
 ```sql
