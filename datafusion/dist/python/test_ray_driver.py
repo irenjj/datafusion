@@ -233,6 +233,7 @@ class RayWorkerTests(unittest.TestCase):
     def test_stdin_payload_uses_only_object_ref_and_child_environment(self):
         public = {
             "AWS_ENDPOINT": "http://host:80",
+            "AWS_COPY_IF_NOT_EXISTS": "header: cf-copy-destination-if-none-match: *",
             "DF_DIST_LLM_BACKEND": "openai",
             "DF_DIST_LLM_PROVIDERS": json.dumps({
                 "qwen-openai": {
@@ -410,6 +411,7 @@ class RayWorkerTests(unittest.TestCase):
     def test_default_payload_inherits_only_worker_settings(self):
         env = {
             "AWS_ENDPOINT": "http://s3.invalid",
+            "AWS_COPY_IF_NOT_EXISTS": "multipart",
             "OPENAI_API_KEY": "fixture-key",
             "DF_DIST_LLM_PROVIDERS": '{"provider":{"api_key_env":"NAMED_KEY"}}',
             "NAMED_KEY": "fixture-named-key",
