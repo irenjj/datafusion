@@ -350,6 +350,11 @@ fn optimize_projections(
                 .collect()
         }
         LogicalPlan::Extension(extension) => {
+            if let Some(input) = extension.node.bypass_if_unused(indices.indices()) {
+                return Transformed::yes(input.clone()).transform_data(|input| {
+                    optimize_projections(input, config, indices)
+                });
+            }
             if let Some(necessary_children_indices) =
                 extension.node.necessary_children_exprs(indices.indices())
             {
@@ -1940,6 +1945,84 @@ mod tests {
         Projection: test.a, Int32(0) AS d
           NoOpUserDefined
             TableScan: test projection=[a]
+        "
+        )
+    }
+
+    #[test]
+    fn test_extension_bypass_if_unused() -> Result<()> {
+        #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd)]
+        struct BypassableUserDefined(Arc<LogicalPlan>);
+
+        impl UserDefinedLogicalNodeCore for BypassableUserDefined {
+            fn name(&self) -> &str {
+                "BypassableUserDefined"
+            }
+
+            fn inputs(&self) -> Vec<&LogicalPlan> {
+                vec![&self.0]
+            }
+
+            fn schema(&self) -> &DFSchemaRef {
+                self.0.schema()
+            }
+
+            fn expressions(&self) -> Vec<Expr> {
+                vec![]
+            }
+
+            fn fmt_for_explain(&self, f: &mut Formatter) -> std::fmt::Result {
+                f.write_str(self.name())
+            }
+
+            fn with_exprs_and_inputs(
+                &self,
+                _exprs: Vec<Expr>,
+                _inputs: Vec<LogicalPlan>,
+            ) -> Result<Self> {
+                Ok(self.clone())
+            }
+
+            fn bypass_if_unused(
+                &self,
+                required_columns: &[usize],
+            ) -> Option<&LogicalPlan> {
+                assert_eq!(required_columns, &[1]);
+                Some(self.inputs()[0])
+            }
+        }
+
+        let extension = LogicalPlan::Extension(Extension {
+            node: Arc::new(BypassableUserDefined(Arc::new(test_table_scan()?))),
+        });
+        let plan = LogicalPlanBuilder::from(extension)
+            .project([col("b")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        TableScan: test projection=[b]
+        "
+        )
+    }
+
+    #[test]
+    fn test_extension_default_keeps_node() -> Result<()> {
+        let input = Arc::new(test_table_scan()?);
+        let extension = LogicalPlan::Extension(Extension {
+            node: Arc::new(NoOpUserDefined::new(Arc::clone(input.schema()), input)),
+        });
+        let plan = LogicalPlanBuilder::from(extension)
+            .project([col("b")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b
+          NoOpUserDefined
+            TableScan: test projection=[b]
         "
         )
     }
