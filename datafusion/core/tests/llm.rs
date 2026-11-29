@@ -10,6 +10,15 @@ mod contract;
 mod fuzz;
 #[path = "llm/harness.rs"]
 mod harness;
+#[path = "llm/multimodal.rs"]
+mod multimodal;
+#[cfg(all(
+    feature = "ai-http",
+    feature = "parquet",
+    feature = "encoding_expressions"
+))]
+#[path = "llm/multimodal_images.rs"]
+mod multimodal_images;
 #[path = "llm/scripted_backend.rs"]
 mod scripted_backend;
 #[path = "llm/vision.rs"]

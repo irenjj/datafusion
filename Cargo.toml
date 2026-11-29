@@ -166,6 +166,8 @@ indexmap = "2.14.0"
 insta = { version = "1.47.2", features = ["glob", "filters"] }
 itertools = "0.15"
 itoa = "1.0"
+jpeg-decoder = { version = "0.3.2", default-features = false, features = ["platform_independent"] }
+jpeg-encoder = { version = "0.7.1", default-features = false }
 lance = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 liblzma = { version = "0.4.6", features = ["static"] }
 log = "^0.4"
