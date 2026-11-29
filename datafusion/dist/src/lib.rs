@@ -8,6 +8,7 @@
 mod ai;
 mod codec;
 mod fingerprint;
+mod gc;
 #[cfg(feature = "lake")]
 mod lake;
 mod manifest_table;
@@ -23,6 +24,7 @@ pub use codec::{
     DistExtensionRegistry, DistPhysicalCodec, ExtensionOperatorPolicy,
     NamedPhysicalExtensionCodec,
 };
+pub use gc::{GcReport, gc_stage};
 #[cfg(feature = "lake")]
 pub use lake::backfill_lance;
 pub use manifest_table::StageOutputReader;

@@ -144,7 +144,13 @@ Each actor runs one split at a time in a resident `dist-worker serve` process. T
 
 `--max-global-inflight` caps active split attempts across the job. `--max-splits-per-minute N` permits one initial dispatch and refills a one-token bucket every `60 / N` seconds. The coordinator queues excess work and counts retries as fresh dispatches. Backend request concurrency and retries within a split follow their own settings.
 
-`dist-worker serve` accepts newline-delimited JSON on stdin and replies with one JSON line per request on stdout. Send `{"command":"ping"}` to get the protocol name. Send `load_job` with a nonempty `job_id` and the parsed stage-job object in `job`. An optional `output_root` follows the same checkpoint-root rules as the stateless CLI. With that job ID, send `run_split` with `split_id` and `attempt_id`, `commit_split` with the resulting `receipt`, or `finalize_stage`. Success replies contain `ok: true` and `result`. Failure replies contain `ok: false` and an `error` object with `code` and `message`. After the last request, send `{"command":"shutdown"}` or close stdin.
+`--max-rpm` and `--max-tpm` set optional job-wide soft budgets for inference requests and total input plus output tokens across providers. The driver settles each completed attempt's reported usage in a rolling 60-second window, including reported metrics from failed or expired attempts. The first split probes alone and reserves the full budget. After a successful receipt reports usage, new attempts reserve the rounded-up mean per completed split, with a minimum of one unit per enabled budget. A new attempt normally fits only when its estimate, outstanding reservations and the window's settled usage fit both budgets. An estimate larger than a budget can run alone once both enabled windows are empty, with one warning per driver.
+
+These budgets apply at split dispatch. Requests still run at the AI operator's configured concurrency within each split. In the coordinator's accounting window, the overrun after a normal admission is bounded above by the sum of the positive differences between actual and reserved usage for the attempts active at the last admission. At most the effective concurrency at that admission contributes. An oversized split can exceed the budget by its own usage minus the budget. Without a maximum per-split cost there is no finite upper bound on overrun. Request timestamps, usage omitted by a provider, and work lost without a final receipt are outside this accounting.
+
+Enable `--adaptive-concurrency` to halve the effective split concurrency, rounded down with a floor of one, on any reported LLM retry or a `RATE_LIMITED` error or DLQ entry. `--adaptive-cooldown` defaults to 30 seconds after a throttle. Following that period, every `--adaptive-increase-every` consecutive retry-free successful receipts, eight by default, adds one permit up to the configured ceiling. Active attempts continue through a decrease. The ceiling is the minimum of `--concurrency`, `--max-global-inflight` when set, and the pool size and cluster CPU count in actor mode. Split pacing and usage budgets still apply. The driver JSON reports actual decreases, minimum effective concurrency and quota-blocked admission checks under `rate_limit_stats`. The SDK exposes these counters on the returned `StageResult`. They belong to that invocation and are absent when loading the persisted manifest.
+
+`dist-worker serve` accepts newline-delimited JSON on stdin and replies with one JSON line per request on stdout. Send `{"command":"ping"}` to get the protocol name. Send `load_job` with a nonempty `job_id` and the parsed stage-job object in `job`. An optional `output_root` follows the same checkpoint-root rules as the stateless CLI. With that job ID, send `run_split` with `split_id` and `attempt_id`, `commit_split` with the resulting `receipt`, or `finalize_stage`. Success replies contain `ok: true` and `result`. Failure replies contain `ok: false` and an `error` object with `code` and `message`. A failed split can also return `metrics` collected before the error. After the last request, send `{"command":"shutdown"}` or close stdin.
 
 `plan` writes the complete inventory and a `pending_splits` list of split and first-attempt IDs. Use the `pending_splits` list when resuming. The driver checks attempt IDs before publication. Each accepted receipt names immutable files and carries byte counts, row counts and hashes. The sink streams the full candidate files to verify their hashes during commit and also reads an existing winner before accepting it. It validates the marker identity and file presence during resume and finalization. `COMMITTED.json` selects the first durable winner per split. Later attempts accept that winner after verification, even if their output differs. `STAGE_MANIFEST.json` lists those winners in split ID order. Read the Parquet files named by the manifest.
 
@@ -158,6 +164,17 @@ dist-worker plan --sql 'SELECT id + 1 AS id FROM upstream' \
 ```
 
 Rust callers can register the providers returned by `StageOutputReader::data_table()` and `StageOutputReader::dlq_table()` in the session used to open the reader. The manifest paths must match the winning attempt names and the readers check every winning file's presence and every data file's byte count. The Parquet footers provide the schema, including for zero-row data files. When the manifest names zero DLQ files, `dlq` uses the data schema and returns zero rows. `COUNT(*)` works for either DLQ schema. A manifest with zero splits has no data footer and the Rust reader returns a schema inference error. SQL filters run above the provider scan. The scan supports projection and limit. Keep the published files immutable for the duration of the query.
+
+Use `gc-stage` on a finalized stage directory or a job root with one finalized stage. Pass `--dry-run` to validate and report candidates without writes or deletes. The equivalent SDK call is `gc_stage(output_root, dry_run=True, worker="dist-worker")`.
+
+```bash
+dist-worker gc-stage --output-root /shared/out --dry-run
+dist-worker gc-stage --output-root /shared/out
+```
+
+GC verifies the manifest totals and fingerprints, matches every winner to its `COMMITTED.json`, and checks each winning file's presence, data size, SHA-256 and Parquet footer row count before deletion. The manifest, all split markers and all named winners are retained. Candidates are `data.parquet` and `dlq.parquet` under `attempts/split-<16 lowercase hex digits>-attempt-<4 lowercase hex digits>/` that the manifest does not name. Other attempt objects are counted as skipped. The report shows candidate and deleted object and byte counts, up to 20 candidate paths, the retained manifest, marker and winner count, and bytes under the preserved `_replay/` prefix. Replay reservations, snapshots and retry stages stay available.
+
+GC rejects local symlink escapes for winner and candidate paths. Keep the filesystem directory layout stable during collection. Published winner paths stay immutable, so late writes can only add orphan candidates and can never put a winner in the deletion set. Run GC again to collect orphans written after listing. After deletion the worker reopens the stage and decodes both tables to check row counts against the manifest. An interrupted or partially failed delete can be retried. Repeating a successful collection without new writes deletes zero objects.
 
 Add `datafusion/dist/python` to `PYTHONPATH` to use the SDK. `run_stage()` launches the Ray driver with the current Python interpreter and worker environment. It returns the metrics and winner paths from finalization. `StageResult.load()` accepts the same root as `query-stage`, and `StageResult.from_manifest()` accepts a specific manifest file or S3 object. Install `boto3` to load an S3 manifest. The result exposes only the selected paths, with absolute local paths or S3 URIs in split ID order. Storage engines open those paths directly.
 
@@ -175,7 +192,7 @@ assert StageResult.load("/shared/out").data_uris() == result.data_uris()
 print(result.output_rows, result.dlq_uris())
 ```
 
-Pass `execution_mode`, `pool_size`, `max_global_inflight`, and `splits_per_minute` to control dispatch through the SDK. The driver defaults to actor mode, and `pool_size` applies to actors. Pass table bindings through `tables`, `stage_tables`, `stage_dlq_tables`, or `lance_tables`. Each accepts a name-to-path mapping or an iterable of `name=path` strings. Table names must be unique across the bindings. Pass a worker environment dictionary in `secrets` for stdin transport or a regular mode-0600 file in `secrets_file`.
+Pass `execution_mode`, `pool_size`, `max_global_inflight`, and `splits_per_minute` to control dispatch through the SDK. Set `max_rpm`, `max_tpm`, `adaptive_concurrency`, `adaptive_cooldown`, and `adaptive_increase_every` to configure the feedback-based limits. The driver defaults to actor mode, and `pool_size` applies to actors. Pass table bindings through `tables`, `stage_tables`, `stage_dlq_tables`, or `lance_tables`. Each accepts a name-to-path mapping or an iterable of `name=path` strings. Table names must be unique across the bindings. Pass a worker environment dictionary in `secrets` for stdin transport or a regular mode-0600 file in `secrets_file`.
 
 Build `dist-worker` with `--features lake` to plan Lance scans. Add `s3` for `s3://bucket/dataset.lance` and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` bindings with `plan` or `run-local`. The planner records S3 bucket origins, and workers rebuild their bucket bindings from the AWS environment before opening the recorded snapshot. Scans emit Blob references. Vision inference resolves those references through `LakeMediaResolver` when it needs the payload. The `--paimon-table` flag is unavailable.
 
@@ -208,7 +225,7 @@ dist-worker replay-dlq --base-output-root /shared/base --output-root /shared/rep
 dist-worker query-stage --output-root /shared/replayed --sql 'SELECT COUNT(*) FROM data'
 ```
 
-For Ray, pass `--execution-mode actor` or `--execution-mode task` and optionally `--ray-address`. Actor mode accepts `--pool-size`. Install Ray in the driver's Python environment and supply `--ray-driver PATH` or `DF_DIST_RAY_DRIVER` if the driver scripts are installed separately. `--secrets-stdin` reads the same environment JSON as the Ray driver. The Python SDK exposes `replay_dlq(...)`, which accepts `execution_mode`, `ray_address`, and a `secrets` mapping and returns a `StageResult`.
+For Ray, pass `--execution-mode actor` or `--execution-mode task` and optionally `--ray-address`. Actor mode accepts `--pool-size`. Install Ray in the driver's Python environment and supply `--ray-driver PATH` or `DF_DIST_RAY_DRIVER` if the driver scripts are installed separately. `--secrets-stdin` reads the same environment JSON as the Ray driver. The Python SDK exposes `replay_dlq(...)`, which accepts the same coordinator limits as `run_stage()` and returns a `StageResult`. Supplying a scheduling limit selects actor mode by default for both the worker CLI and SDK. Explicit local replay requires omitting Ray scheduling options.
 
 The replay summary includes `prev_data_rows`, `new_data_rows`, and `remaining_dlq_rows` as unique-key counts. The manifest's `dlq_rows` still counts failed cells. For a key with multiple failed cells, the checkpoint must include the split's original row count so the worker can verify key uniqueness. The output keeps upstream successful Parquet files byte for byte and reports inference usage from the replay's winning splits. The worker checks the winner checksums, schema, row counts and key sets before publishing `STAGE_MANIFEST.json`. Both `query-stage` and `StageResult.load()` read the published root directly. Replay assigns new split fingerprints and drops Lake backfill provenance. Use a stage finalized directly from the Lake scan for `backfill-lance`.
 
@@ -220,9 +237,11 @@ The daemon also accepts `{"command":"replay_dlq","options":{...}}` for local exe
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --bin dist-worker
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai -E 'test(manifest_table::) + test(query_stage_and_plan_next_stage)'
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --test worker serve
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist -E 'test(gc::)'
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai -E 'test(replay)'
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai --test worker multimodal_parquet_outputs
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai-http --test worker openai_ca_cert
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai-http --test worker run_split_reports_raised_rate_limit
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features lake --test worker lake_
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features lake,s3 --bin dist-worker job::s3_tests
 cargo tree --locked -p datafusion-dist --features ai
@@ -230,7 +249,7 @@ cargo tree --locked -p datafusion-dist --features ai-http
 python3 -m unittest discover -s datafusion/dist/python -v
 ```
 
-With Ray installed locally and the pinned `parquet-testing` fixtures available, set `DIST_WORKER_E2E` to the built `dist-worker` executable and rerun the Python suite to exercise the actor pool and read back its committed Parquet output. Set `DIST_WORKER_REPLAY_E2E` to a worker built with `ai` and install PyArrow to exercise both Ray replay modes with the mock inference backend.
+With Ray installed locally and the pinned `parquet-testing` fixtures available, set `DIST_WORKER_E2E` to the built `dist-worker` executable and rerun the Python suite to exercise the actor pool and read back its committed Parquet output. Set `DIST_WORKER_REPLAY_E2E` to a worker built with `ai` and install PyArrow to exercise both Ray replay modes with the mock inference backend. Set `DIST_WORKER_429_E2E` to a worker built with `ai-http` to exercise adaptive concurrency after a raised HTTP 429 in both Ray modes.
 
 ## Distributed scheduler replay
 

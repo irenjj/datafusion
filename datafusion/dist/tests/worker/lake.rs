@@ -270,6 +270,66 @@ async fn lake_dv_backfill_key_reorders_visible_winners() -> Result<()> {
 }
 
 #[tokio::test]
+async fn lake_dv_gc_preserves_winners_for_lance_backfill() -> Result<()> {
+    let dir = tempdir()?;
+    let dataset = dir.path().join("source.lance");
+    let baseline =
+        fixture_with_deletions(&dataset, &dir.path().join("external.blob")).await?;
+    let root = dir.path().join("output");
+    let manifest = run_local(&dataset, &root, "SELECT id * 7 AS score FROM source", &[])?;
+    let stage = root
+        .join("stages")
+        .join(manifest["plan_fingerprint"].as_str().unwrap());
+    let splits = manifest["splits"].as_array().unwrap();
+    let winners = splits
+        .iter()
+        .map(|split| {
+            let path = stage.join(split["data_rel_path"].as_str().unwrap());
+            let bytes = fs::read(&path)?;
+            Ok((path, bytes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let split_id = splits[0]["split_id"].as_u64().unwrap();
+    let loser = stage.join(format!(
+        "attempts/split-{split_id:016x}-attempt-0001/data.parquet"
+    ));
+    fs::create_dir(loser.parent().unwrap())?;
+    fs::write(&loser, &winners[0].1)?;
+    let orphan = stage.join("attempts/split-00000000000000ff-attempt-0000/dlq.parquet");
+    fs::create_dir(orphan.parent().unwrap())?;
+    fs::write(&orphan, b"partial attempt")?;
+
+    let gc = || -> Result<Value> {
+        let output = worker()
+            .args(["gc-stage", "--output-root"])
+            .arg(&root)
+            .output()?;
+        Ok(serde_json::from_slice(&successful(output))?)
+    };
+    let report = gc()?;
+    assert_eq!(report["deleted_objects"], 2);
+    assert!(!loser.exists());
+    assert!(!orphan.exists());
+    for (path, bytes) in &winners {
+        assert_eq!(&fs::read(path)?, bytes, "{}", path.display());
+    }
+
+    let response: Value =
+        serde_json::from_slice(&successful(backfill(&dataset, &root)?))?;
+    assert_eq!(response["dataset_version"], baseline + 1);
+    let verified = dir.path().join("verified");
+    run_local(&dataset, &verified, "SELECT id, score FROM source", &[])?;
+    assert_eq!(
+        query_stage(&verified, "SELECT id, score FROM data ORDER BY id")?,
+        VISIBLE_IDS.map(|id| json!({"id": id, "score": id * 7})),
+    );
+    let rerun = gc()?;
+    assert_eq!(rerun["candidate_objects"], 0);
+    assert_eq!(rerun["deleted_objects"], 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn lake_dv_backfill_rejects_bad_keys_and_visible_row_counts() -> Result<()> {
     let dir = tempdir()?;
     let dataset = dir.path().join("source.lance");
