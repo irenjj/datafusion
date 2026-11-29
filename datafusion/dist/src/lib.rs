@@ -15,6 +15,8 @@ mod manifest_table;
 mod plan;
 mod replay;
 mod runner;
+#[cfg(feature = "s3")]
+mod s3_create_copy;
 mod scheduler;
 mod sink;
 
@@ -39,6 +41,8 @@ pub use plan::{
 };
 pub use replay::{DlqReplay, ReplaySummary};
 pub use runner::LocalWorker;
+#[cfg(feature = "s3")]
+pub use s3_create_copy::build_dist_s3_store;
 pub use scheduler::{
     CommitOutcome, LeaseConfig, LeaseError, LeaseToken, LeasedSplitQueue, ManualClock,
     MonotonicClock, MonotonicTime, SplitState, SplitTransition, SystemClock,

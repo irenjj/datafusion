@@ -40,7 +40,7 @@ use datafusion_lake::{
 #[cfg(feature = "lake")]
 use lance::dataset::builder::DatasetBuilder;
 #[cfg(feature = "s3")]
-use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3CopyIfNotExists};
+use object_store::aws::AmazonS3Builder;
 use object_store::{ObjectStore, local::LocalFileSystem, path::Path as StorePath};
 use serde::{Deserialize, Serialize};
 use url::{ParseError, Position, Url};
@@ -540,29 +540,15 @@ impl Location {
                 self.origin()
             );
         }
-        let mut builder = AmazonS3Builder::from_env()
-            .with_bucket_name(self.0.host_str().expect("S3 locations have a bucket"));
-        if builder
-            .get_config_value(&AmazonS3ConfigKey::CopyIfNotExists)
-            .is_none()
-        {
-            // The gateway must support UploadPartCopy and honor If-None-Match: *
-            // on CompleteMultipartUpload for Lance's create-only column files.
-            builder = builder.with_copy_if_not_exists(S3CopyIfNotExists::Multipart);
-        }
-        Ok(builder)
+        Ok(AmazonS3Builder::from_env()
+            .with_bucket_name(self.0.host_str().expect("S3 locations have a bucket")))
     }
 
     fn store(&self) -> Result<Arc<dyn ObjectStore>> {
         Ok(match self.0.scheme() {
             "file" => Arc::new(LocalFileSystem::new()),
             #[cfg(feature = "s3")]
-            "s3" => Arc::new(self.s3_builder()?.build().map_err(|_| {
-                plan_datafusion_err!(
-                    "Cannot configure S3 object store for {}. Check the AWS connection settings and AWS_COPY_IF_NOT_EXISTS",
-                    self.origin()
-                )
-            })?),
+            "s3" => datafusion_dist::build_dist_s3_store(self.s3_builder()?)?,
             scheme => return plan_err!("Unsupported object store binding: {scheme}"),
         })
     }
@@ -750,25 +736,32 @@ fn validate_env_name(name: &str, field: &str) -> Result<()> {
 mod s3_tests {
     use std::process::Command;
 
-    use object_store::ClientConfigKey;
+    use object_store::{ClientConfigKey, aws::AmazonS3ConfigKey};
 
     use super::*;
 
     #[cfg(feature = "lake")]
+    mod loopback;
+
+    #[cfg(feature = "lake")]
     #[tokio::test]
     async fn lance_reuses_registered_s3_store_for_scan_and_backfill() -> Result<()> {
+        lance_s3_roundtrip(Arc::new(object_store::memory::InMemory::new())).await
+    }
+
+    #[cfg(feature = "lake")]
+    async fn lance_s3_roundtrip(store: Arc<dyn ObjectStore>) -> Result<()> {
         use datafusion::arrow::array::{Int32Array, RecordBatch};
         use datafusion::execution::object_store::ObjectStoreUrl;
         use lance_table_runtime::InsertBuilder;
         use object_store::ObjectStoreExt;
-        use object_store::memory::InMemory;
 
         let ctx = session(true)?;
         let location = Location::parse("s3://lance-fixture/source%20data.lance")?;
-        let store = Arc::new(InMemory::new());
         ctx.register_object_store(&location.0, store.clone());
         let input_stores = BTreeSet::from([location.origin().to_owned()]);
         let stores = lake_object_stores(&ctx, &input_stores)?;
+        assert!(Arc::ptr_eq(&store, &stores.resolve(&location.0).unwrap()));
         register_lake_runtime(&ctx, &stores);
         let rows = RecordBatch::try_from_iter([(
             "id",
@@ -882,13 +875,13 @@ mod s3_tests {
         let Ok(expected_copy) = std::env::var("DF_DIST_TEST_S3_CONFIG") else {
             const TEST: &str = "job::s3_tests::s3_builder_preserves_environment";
             let custom = "header: cf-copy-destination-if-none-match: *";
-            for (configured, expected) in [(Some(custom), custom), (None, "multipart")] {
+            for configured in [Some(custom), None] {
                 let mut command = Command::new(std::env::current_exe()?);
                 command
                     .args(["--exact", TEST, "--nocapture"])
                     .env_clear()
                     .envs([
-                        ("DF_DIST_TEST_S3_CONFIG", expected),
+                        ("DF_DIST_TEST_S3_CONFIG", configured.unwrap_or_default()),
                         ("AWS_BUCKET", "environment-bucket"),
                         ("AWS_ENDPOINT", "http://host:80"),
                         ("AWS_ALLOW_HTTP", "true"),
@@ -914,6 +907,10 @@ mod s3_tests {
         use AmazonS3ConfigKey::*;
         let location = Location::parse("s3://stage-bucket/path/file.parquet")?;
         let builder = location.s3_builder()?;
+        assert_eq!(
+            builder.get_config_value(&CopyIfNotExists).as_deref(),
+            (!expected_copy.is_empty()).then_some(expected_copy.as_str())
+        );
         for (key, value) in [
             (Bucket, "stage-bucket"),
             (Endpoint, "http://host:80"),
@@ -922,11 +919,10 @@ mod s3_tests {
             (Region, "us-west-2"),
             (AccessKeyId, "test-key"),
             (SecretAccessKey, "test-secret"),
-            (CopyIfNotExists, expected_copy.as_str()),
         ] {
             assert_eq!(builder.get_config_value(&key).as_deref(), Some(value));
         }
-        builder.build()?;
+        location.store()?;
         Ok(())
     }
 }

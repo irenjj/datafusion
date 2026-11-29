@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
+use std::fmt::Write;
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
@@ -39,7 +40,7 @@ use datafusion_proto::protobuf::{
     physical_plan_node::PhysicalPlanType,
 };
 use futures::{TryStreamExt, stream};
-use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+use object_store::{Error as StoreError, ObjectStore, ObjectStoreExt, path::Path};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -530,37 +531,223 @@ fn storage_error(uri: &Url, operation: &str, error: DataFusionError) -> DataFusi
     if uri.scheme() != "s3" {
         return error;
     }
-    let store_error = std::iter::successors(error.source(), |&source| source.source())
-        .find_map(|source| source.downcast_ref::<object_store::Error>());
-    // Gateway responses may echo signed request details.
-    let reason = match store_error {
-        Some(
-            object_store::Error::NotSupported { .. }
-            | object_store::Error::NotImplemented { .. },
-        ) => "operation unsupported by the configured store",
-        Some(
-            object_store::Error::AlreadyExists { .. }
-            | object_store::Error::Precondition { .. },
-        ) => "object store precondition failed",
-        Some(object_store::Error::PermissionDenied { .. }) => "access denied",
-        Some(object_store::Error::Unauthenticated { .. }) => "authentication failed",
-        Some(object_store::Error::NotFound { .. }) => "object not found",
-        Some(_) => "object store request failed",
-        None if matches!(
-            error.find_root(),
-            DataFusionError::External(_) | DataFusionError::IoError(_)
-        ) =>
-        {
-            "storage request failed"
-        }
-        None => return error,
+    let mut location =
+        format!("s3://{}{}", uri.host_str().unwrap_or_default(), uri.path());
+    let sources = || std::iter::successors(error.source(), |&source| source.source());
+    let Some(store_error) =
+        sources().find_map(|source| source.downcast_ref::<StoreError>())
+    else {
+        let reason = if sources().any(|source| {
+            source.is::<std::io::Error>()
+                || matches!(
+                    source.downcast_ref::<lance::Error>(),
+                    Some(lance::Error::IO { .. })
+                )
+        }) {
+            "IoError"
+        } else {
+            match error.find_root() {
+                DataFusionError::External(_) => "External",
+                DataFusionError::Plan(_) => "Plan",
+                DataFusionError::Execution(_) => "Execution",
+                DataFusionError::NotImplemented(_) => "NotImplemented",
+                DataFusionError::ArrowError(..) => "ArrowError",
+                DataFusionError::ParquetError(_) => "ParquetError",
+                _ => "DataFusionError",
+            }
+        };
+        return exec_datafusion_err!("{operation} at {location}: {reason}");
     };
-    exec_datafusion_err!("{operation} at {uri}: {reason}")
+
+    let (variant, path) = store_error_variant(store_error);
+    if let Some(path) = path.and_then(|path| relative_object_path(uri, path)) {
+        location.truncate(location.trim_end_matches('/').len());
+        write!(location, "/{path}").unwrap();
+    }
+    let mut reason = variant.to_owned();
+    if let Some(source) =
+        std::iter::successors(store_error.source(), |&source| source.source()).last()
+    {
+        #[cfg(feature = "s3")]
+        if let Some(error) =
+            source.downcast_ref::<crate::s3_create_copy::CreateCopyError>()
+        {
+            return exec_datafusion_err!("{operation} at {location}: {variant}, {error}");
+        }
+        // The S3 HTTP response error type is private. Only emit validated fields
+        // from its Display since request URLs and gateway responses can echo secrets.
+        let display = source.to_string();
+        if let Some((status, code)) = s3_response_fields(&display) {
+            if let Some(status) = status {
+                write!(reason, ", HTTP {status}").unwrap();
+            }
+            if let Some(code) = code {
+                write!(reason, ", S3 code {code}").unwrap();
+            }
+        }
+    }
+    exec_datafusion_err!("{operation} at {location}: {reason}")
+}
+
+fn store_error_variant(error: &StoreError) -> (&'static str, Option<&str>) {
+    match error {
+        StoreError::Generic { .. } => ("Generic", None),
+        StoreError::NotFound { path, .. } => ("NotFound", Some(path)),
+        StoreError::InvalidPath { .. } => ("InvalidPath", None),
+        StoreError::JoinError { .. } => ("JoinError", None),
+        StoreError::NotSupported { .. } => ("NotSupported", None),
+        StoreError::NotImplemented { .. } => ("NotImplemented", None),
+        StoreError::AlreadyExists { path, .. } => ("AlreadyExists", Some(path)),
+        StoreError::Precondition { path, .. } => ("Precondition", Some(path)),
+        StoreError::NotModified { path, .. } => ("NotModified", Some(path)),
+        StoreError::PermissionDenied { path, .. } => {
+            ("PermissionDenied (access denied)", Some(path))
+        }
+        StoreError::Unauthenticated { path, .. } => ("Unauthenticated", Some(path)),
+        StoreError::UnknownConfigurationKey { .. } => ("UnknownConfigurationKey", None),
+        _ => ("ObjectStoreError", None),
+    }
+}
+
+fn relative_object_path(uri: &Url, path: &str) -> Option<String> {
+    let root = Path::from_url_path(uri.path()).ok()?;
+    let path = Path::parse(path).ok()?;
+    let suffix = path.prefix_match(&root)?;
+    let mut relative = Vec::new();
+    for segment in suffix {
+        let segment = segment.as_ref();
+        if !segment.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
+        }) {
+            return None;
+        }
+        relative.push(segment.to_owned());
+    }
+    (!relative.is_empty()).then(|| relative.join("/"))
+}
+
+fn s3_response_fields(display: &str) -> Option<(Option<u16>, Option<&str>)> {
+    let response = match display.strip_prefix("Error performing ") {
+        Some(request) => request.split_once(" - ")?.1,
+        None => display,
+    };
+    let (status, body) = if let Some(response) =
+        response.strip_prefix("Server returned non-2xx status code: ")
+    {
+        let (status, body) = response.split_once(": ")?;
+        let status = status.split(' ').next()?;
+        if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let status = status
+            .parse::<u16>()
+            .ok()
+            .filter(|status| (100..=599).contains(status))?;
+        (Some(status), body)
+    } else {
+        (
+            None,
+            response.strip_prefix("Server returned error response: ")?,
+        )
+    };
+    let code = body
+        .split_once("<Code>")
+        .and_then(|(_, body)| body.split_once("</Code>"))
+        .map(|(code, _)| code)
+        .filter(|code| {
+            (1..=64).contains(&code.len())
+                && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+    Some((status, code))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_DATASET_URI: &str = "s3://fixture/source%20data.lance";
+    const COPY_FRAGMENT: &str = "Write Lance backfill fragment 3 with copy-if-not-exists";
+    const GATEWAY_ECHO: &str = "http://10.1.2.3:9000/fixture/source?uploadId=abc&X-Amz-Signature=deadbeef&X-Amz-Security-Token=fake-token Authorization: Credential=fake-key Signature=fake-signature";
+
+    #[test]
+    fn s3_copy_failure_retains_only_status_and_validated_error_code() {
+        let uri = Url::parse(TEST_DATASET_URI).unwrap();
+        let error = DataFusionError::External(Box::new(object_store::Error::Generic {
+            store: "S3",
+            source: format!(
+                "Error performing PUT {GATEWAY_ECHO} - Server returned non-2xx status code: 411 Length Required: <Error><Code>MissingContentLength</Code><Message>private gateway body {GATEWAY_ECHO}</Message></Error>"
+            )
+            .into(),
+        }))
+        .context(GATEWAY_ECHO);
+        let message = storage_error(&uri, COPY_FRAGMENT, error).to_string();
+        for expected in [
+            COPY_FRAGMENT,
+            TEST_DATASET_URI,
+            "Generic",
+            "HTTP 411",
+            "MissingContentLength",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        for excluded in [
+            "10.1.2.3",
+            "9000",
+            "uploadId",
+            "deadbeef",
+            "Signature=",
+            "Credential=",
+            "fake-key",
+            "fake-signature",
+            "X-Amz-Security-Token",
+            "fake-token",
+            "Authorization",
+            "private gateway body",
+        ] {
+            assert!(!message.contains(excluded), "{message}");
+        }
+    }
+
+    #[test]
+    fn s3_copy_failure_rejects_invalid_status_and_error_codes() {
+        let uri = Url::parse(TEST_DATASET_URI).unwrap();
+        for (status, code) in [
+            ("4110", "OversizedStatus".to_owned()),
+            ("411 Length Required", "Invalid-Code".to_owned()),
+            ("411 Length Required", "a".repeat(65)),
+            ("411 Length Required", "Bad.Code".to_owned()),
+        ] {
+            let error = DataFusionError::ObjectStore(Box::new(object_store::Error::Generic {
+                store: "S3",
+                source: format!(
+                    "Server returned non-2xx status code: {status}: <Error><Code>{code}</Code><Message>{GATEWAY_ECHO}</Message></Error>"
+                )
+                .into(),
+            }));
+            let message = storage_error(&uri, COPY_FRAGMENT, error).to_string();
+            assert!(message.contains("Generic"), "{message}");
+            assert_eq!(
+                message.contains("HTTP 411"),
+                status.starts_with("411 "),
+                "{message}"
+            );
+            assert!(!message.contains(&code), "{message}");
+            assert!(!message.contains("10.1.2.3"), "{message}");
+        }
+    }
+
+    #[test]
+    fn s3_lance_io_failure_retains_category_without_gateway_details() {
+        let uri = Url::parse(TEST_DATASET_URI).unwrap();
+        let lance = lance::Error::io_source(std::io::Error::other(GATEWAY_ECHO).into());
+        let error = DataFusionError::External(Box::new(lance)).context(GATEWAY_ECHO);
+        let message = storage_error(&uri, COPY_FRAGMENT, error).to_string();
+        assert!(message.contains(COPY_FRAGMENT), "{message}");
+        assert!(message.contains(TEST_DATASET_URI), "{message}");
+        assert!(message.contains("IoError"), "{message}");
+        assert!(!message.contains("10.1.2.3"), "{message}");
+        assert!(!message.contains("fake-key"), "{message}");
+    }
 
     #[test]
     fn s3_publication_failure_reports_operation_and_path_without_gateway_body() {
@@ -579,6 +766,8 @@ mod tests {
             "{message}"
         );
         assert!(message.contains(uri.as_str()), "{message}");
+        assert!(message.contains("/data/columns.lance"), "{message}");
+        assert!(message.contains("PermissionDenied"), "{message}");
         assert!(message.contains("access denied"), "{message}");
         assert!(!message.contains("fixture-credential"));
     }
