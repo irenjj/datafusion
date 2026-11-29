@@ -106,6 +106,7 @@ impl SessionStateDefaults {
         {
             functions.push(crate::llm::marker_udf());
             functions.extend(crate::llm::multimodal_marker_udfs());
+            functions.push(datafusion_ai::mp4_keyframe_refs_udf());
         }
 
         functions

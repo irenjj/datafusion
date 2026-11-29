@@ -55,6 +55,217 @@ fn uri_list<'a>(images: impl IntoIterator<Item = &'a str>) -> ListArray {
 }
 
 #[tokio::test]
+async fn mp4_keyframe_refs_returns_media_ranges_and_plans_as_vision_input() -> Result<()>
+{
+    use datafusion::arrow::array::{BinaryArray, Int64Array};
+    use datafusion::arrow::datatypes::UInt64Type;
+
+    fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [(8 + body.len() as u32).to_be_bytes().as_slice(), kind, body].concat()
+    }
+    fn words(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect()
+    }
+    let movie = |codec: &[u8; 4]| {
+        let hdlr = atom(b"hdlr", &[&[0; 8][..], b"vide", &[0; 12]].concat());
+        let stsd = atom(b"stsd", &[words(&[0, 1]), atom(codec, &[])].concat());
+        let stbl = atom(
+            b"stbl",
+            &[
+                stsd,
+                atom(b"stsc", &words(&[0, 1, 1, 1, 1])),
+                atom(b"stsz", &words(&[0, 0, 2, 12, 8])),
+                atom(b"stco", &words(&[0, 2, 200, 400])),
+            ]
+            .concat(),
+        );
+        let media = atom(b"mdia", &[hdlr, atom(b"minf", &stbl)].concat());
+        atom(b"moov", &atom(b"trak", &media))
+    };
+    let jpeg = movie(b"mjpg");
+    let h264 = movie(b"avc1");
+    let (ctx, resolver) = vision_context();
+    ctx.register_batch(
+        "clips",
+        RecordBatch::try_from_iter([
+            (
+                "uri",
+                Arc::new(StringArray::from(vec![IMAGE_A, IMAGE_B])) as ArrayRef,
+            ),
+            (
+                "mp4_bytes",
+                Arc::new(BinaryArray::from_vec(vec![
+                    jpeg.as_slice(),
+                    h264.as_slice(),
+                ])),
+            ),
+            ("frames", Arc::new(Int64Array::from(vec![4, 1]))),
+        ])?,
+    )?;
+
+    let df = ctx.sql("SELECT mp4_keyframe_refs(uri, mp4_bytes, 4) AS refs FROM clips WHERE uri = 'memory://test/a'").await?;
+    let DataType::List(item) = df.schema().field(0).data_type() else {
+        panic!("expected list of media references");
+    };
+    item.try_extension_type::<MediaRefType>()?;
+    let batches = df.collect().await?;
+    let entries = batches[0].column(0).as_list::<i32>().value(0);
+    let entries = entries.as_struct();
+    assert_eq!(
+        entries
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(IMAGE_A); 2]
+    );
+    assert_eq!(
+        entries
+            .column(1)
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ref(),
+        &[200, 400]
+    );
+    assert_eq!(
+        entries
+            .column(2)
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ref(),
+        &[12, 8]
+    );
+    assert_eq!(entries.column(3).null_count(), 2);
+    assert_eq!(
+        entries
+            .column(4)
+            .as_string::<i32>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("image/jpeg"); 2]
+    );
+
+    ctx.sql("SELECT vlm('p', mp4_keyframe_refs(uri, mp4_bytes), 'm', '{}') FROM clips")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let unsupported = ctx.sql(r#"SELECT vlm('p', mp4_keyframe_refs(uri, mp4_bytes, frames), 'm', '{"on_error":"envelope"}') AS answer FROM clips WHERE uri = 'memory://test/b'"#)
+        .await?.collect().await?;
+    let envelope = unsupported[0].column(0).as_struct();
+    assert!(
+        envelope
+            .column(2)
+            .as_string::<i32>()
+            .value(0)
+            .contains("video samples")
+    );
+    assert_eq!(
+        envelope.column(3).as_boolean().iter().collect::<Vec<_>>(),
+        [Some(false)]
+    );
+    assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[cfg(all(feature = "ai-http", feature = "parquet"))]
+#[tokio::test]
+async fn sql_vision_transcodes_png_to_jpeg_over_http() -> Result<()> {
+    use std::time::Duration;
+
+    use datafusion::datasource::listing::ListingTableUrl;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::functions::encoding::expr_fn::decode;
+    use datafusion::llm::{OpenAiHttpBackend, OpenAiHttpConfig};
+    use datafusion_ai::ObjectStoreMediaResolver;
+    use tokio::net::TcpListener;
+
+    const PNG: &[u8] = include_bytes!("fixtures/downsample-96x48.png");
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("source.png");
+    std::fs::write(&path, PNG)?;
+    let uri = ListingTableUrl::parse(path.to_str().unwrap())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let key = "loopback-jpeg-test-key";
+    let backend = OpenAiHttpBackend::try_new(OpenAiHttpConfig {
+        base_url: format!("http://{}/v1", listener.local_addr()?),
+        api_key: Some(key.into()),
+        api_key_env: None,
+        ca_cert_pem: None,
+    })?;
+    let runtime = Arc::new(RuntimeEnv::default());
+    let resolver =
+        ObjectStoreMediaResolver::new(Arc::clone(&runtime.object_store_registry));
+    let ctx = SessionContext::new_with_config_rt(
+        SessionConfig::new().with_extension(Arc::new(resolver)),
+        runtime,
+    );
+    ctx.state()
+        .llm_provider_registry()
+        .register("http", Arc::new(backend))?;
+    let serve = async {
+        let (endpoint, body, socket) = super::read_http_request(&listener, key).await;
+        assert_eq!(endpoint, "/v1/chat/completions");
+        let url = body["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        let encoded = url.strip_prefix("data:image/jpeg;base64,").unwrap();
+        let decoded = ctx
+            .read_empty()?
+            .select(vec![decode(lit(encoded), lit("base64"))])?
+            .collect()
+            .await?;
+        let jpeg = decoded[0].column(0).as_binary::<i32>().value(0);
+        assert!(jpeg.starts_with(b"\xff\xd8") && jpeg.ends_with(b"\xff\xd9"));
+        let sof = jpeg
+            .windows(2)
+            .position(|marker| marker == b"\xff\xc0")
+            .unwrap();
+        assert_eq!(&jpeg[sof + 4..sof + 9], &[8, 0, 32, 0, 64]);
+        super::write_http_response(
+            socket,
+            r#"{"choices":[{"message":{"content":"jpeg received"}}]}"#,
+        )
+        .await;
+        Ok::<_, DataFusionError>(jpeg.len())
+    };
+    let sql = format!(
+        r#"SELECT vlm('p', '{}', 'm', '{{"provider":"http","image_max_edge":64,"image_output_format":"jpeg","image_jpeg_quality":90}}') AS answer"#,
+        uri.as_str()
+    );
+    let ((_, batches), sent_bytes) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(harness::run(&ctx, &sql), serve)
+        })
+        .await
+        .expect("SQL and loopback HTTP request must finish")?;
+    assert_eq!(harness::strings(&batches, 0), [Some("jpeg received")]);
+    assert!(sent_bytes > PNG.len());
+    drop(listener);
+    let sql = format!(
+        r#"SELECT vlm('p', '{}', 'm', '{{"provider":"http","max_retries":0,"on_error":"envelope","image_max_edge":64,"image_output_format":"jpeg","image_jpeg_quality":90,"max_row_media_bytes":{}}}') AS answer"#,
+        uri.as_str(),
+        PNG.len()
+    );
+    let (_, rejected) = harness::run(&ctx, &sql).await?;
+    let envelope = rejected[0].column(0).as_struct();
+    assert!(
+        envelope
+            .column(2)
+            .as_string::<i32>()
+            .value(0)
+            .contains("preprocessed media exceeds max_row_media_bytes")
+    );
+    assert_eq!(
+        envelope.column(3).as_boolean().iter().collect::<Vec<_>>(),
+        [Some(false)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn vision_accepts_all_three_list_types() -> Result<()> {
     let (ctx, resolver) = vision_context();
     let mut large = LargeListBuilder::new(StringViewBuilder::new());
@@ -194,11 +405,11 @@ async fn vision_validates_image_resize_options_at_planning() -> Result<()> {
     for (sql, message) in [
         (
             r#"SELECT llm('prompt', 'm', '{"image_max_edge":16}')"#,
-            "image_max_edge is only supported by vlm()",
+            "image_max_edge requires a media input",
         ),
         (
             r#"SELECT embed('prompt', 'm', '{"dimension":4,"image_max_edge":16}')"#,
-            "image_max_edge is only supported by vlm()",
+            "image_max_edge requires a media input",
         ),
     ] {
         harness::assert_plan_error(&ctx, sql, &[message]).await;
